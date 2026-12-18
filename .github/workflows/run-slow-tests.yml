@@ -106,8 +106,8 @@ jobs:
       # devtools::test() only loads it in the main R process.
       # quick = TRUE builds in src/, so load_all() in the next step reuses this
       # build and the serial and parallel runs use the same compiled FIMS.
-      - name: Install FIMS for Parallel Workers
-     if: contains(fromJSON('["slow","fims_retrospective","fims_likelihood"]'), matrix.test_type)
+     - name: Install FIMS for Parallel Workers
+        if: matrix.test_type == 'slow' || matrix.test_type == 'fims_retrospective' || matrix.test_type == 'fims_likelihood'
      shell: Rscript {0}
      run: devtools::install(quick = TRUE)
 
