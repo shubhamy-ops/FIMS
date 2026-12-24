@@ -6,7 +6,7 @@ on:
   pull_request:
     branches:
       - main
-    paths: &core_paths
+      paths:
       - 'DESCRIPTION'
       - 'NAMESPACE'
       - 'R/**'
@@ -19,7 +19,17 @@ on:
   push:
     branches:
       - main
-    paths: *core_paths
+    paths:
+      - 'DESCRIPTION'
+      - 'NAMESPACE'
+      - 'R/**'
+      - 'src/**'
+      - 'tests/**'
+      - 'inst/**'
+      - 'data/**'
+      - 'data-raw/**'
+      - '.github/workflows/run-slow-tests.yml'
+   
   # This runs at 00:00 UTC every Monday
   schedule:
     - cron: '0 0 * * 1'  
