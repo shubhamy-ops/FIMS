@@ -1004,6 +1004,85 @@ find_table_sources <- function(data, fleets, years) {
     )
 }
 
+# A year without its own rows reads the rows chosen by find_table_sources().
+# Before the first or after the last dated year, that is how a timing = NA
+# default with overrides is meant to work. A year between 2 dated years of the
+# same fleet, or of the fleet = NA rows, may instead mean rows were left out by
+# mistake, so it is reported. It is a message, not a warning, because a
+# default with overrides in several years is also valid.
+inform_filled_years <- function(data, type) {
+  type_data <- dplyr::filter(data, .data[["type"]] == .env[["type"]])
+  gaps <- type_data |>
+    dplyr::filter(!is.na(.data[["timing"]])) |>
+    dplyr::distinct(.data[["fleet"]], previous_year = .data[["timing"]]) |>
+    dplyr::arrange(.data[["previous_year"]]) |>
+    dplyr::mutate(
+      next_year = dplyr::lead(.data[["previous_year"]]),
+      .by = "fleet"
+    ) |>
+    dplyr::filter(.data[["next_year"]] > .data[["previous_year"]] + 1)
+  if (NROW(gaps) == 0) {
+    return(invisible(TRUE))
+  }
+  gap_years <- dplyr::reframe(
+    gaps,
+    year = (.data[["previous_year"]] + 1):(.data[["next_year"]] - 1),
+    .by = dplyr::all_of(c("fleet", "previous_year", "next_year"))
+  )
+  # Within a gap every year reads the same fleet's rows. A gap with a year
+  # that reads nothing is left to the checks for missing years.
+  filled_gaps <- find_table_sources(
+    type_data,
+    fleets = unique(gap_years[["fleet"]]),
+    years = unique(gap_years[["year"]])
+  ) |>
+    dplyr::inner_join(gap_years, by = c("fleet", "year"), na_matches = "na") |>
+    dplyr::summarize(
+      has_source = all(.data[["has_source"]]),
+      .by = dplyr::all_of(
+        c("fleet", "previous_year", "next_year", "source_fleet")
+      )
+    ) |>
+    dplyr::filter(.data[["has_source"]])
+  if (NROW(filled_gaps) == 0) {
+    return(invisible(TRUE))
+  }
+  fleet_label <- dplyr::if_else(
+    is.na(filled_gaps[["fleet"]]),
+    "fleet = NA",
+    paste0("fleet \"", filled_gaps[["fleet"]], "\"")
+  )
+  first_year <- filled_gaps[["previous_year"]] + 1
+  last_year <- filled_gaps[["next_year"]] - 1
+  year_label <- dplyr::if_else(
+    first_year == last_year,
+    paste("year", first_year, "has no rows and reads"),
+    paste0("years ", first_year, "-", last_year, " have no rows and read")
+  )
+  source_label <- dplyr::if_else(
+    is.na(filled_gaps[["source_fleet"]]) & !is.na(filled_gaps[["fleet"]]),
+    "the fleet = NA rows",
+    "its timing = NA rows"
+  )
+  gap_messages <- glue::glue(
+    "{fleet_label}: {year_label} {source_label}, between its dated years ",
+    "{filled_gaps[['previous_year']]} and {filled_gaps[['next_year']]}."
+  )
+  # cli_inform() reads braces as code, so braces in fleet names are doubled
+  # to print as written.
+  gap_messages <- gsub("([{}])", "\\1\\1", gap_messages)
+  names(gap_messages) <- rep("*", length(gap_messages))
+  cli::cli_inform(c(
+    "i" = "{.var {type}} has years between dated rows that are filled from
+    other rows:",
+    gap_messages,
+    "i" = "Add rows for these years if they were left out by mistake.",
+    "i" = "Use {.code dplyr::distinct(dplyr::filter(data, type == '{type}'),
+    fleet, timing)} to see the years with rows."
+  ))
+  invisible(TRUE)
+}
+
 # Returns the age_to_length_conversion table a fleet uses in each model year,
 # chosen by find_table_sources(). When every year uses the same rows, 1 table
 # is returned (timing = NA) for all years.
@@ -1213,26 +1292,6 @@ validate_age_to_length_conversion <- function(data, ages, years,
       zero_messages
     ))
   }
-  # A length that no age can reach has an expected composition of 0, which
-  # makes the length-composition likelihood undefined.
-  zero_lengths <- data |>
-    dplyr::summarize(
-      total = sum(.data[["observed"]]),
-      .by = c("fleet", "timing", "length")
-    ) |>
-    dplyr::filter(.data[["total"]] == 0)
-  if (NROW(zero_lengths) > 0) {
-    zero_messages <- glue::glue(
-      "Length {zero_lengths[['length']]}",
-      "{table_label(zero_lengths[['fleet']], zero_lengths[['timing']])}",
-      " is all 0."
-    )
-    names(zero_messages) <- rep("*", length(zero_messages))
-    cli::cli_abort(c(
-      "{.var age_to_length_conversion} values cannot all be 0 for a length.",
-      zero_messages
-    ))
-  }
   # Counts (unit = "number") are rescaled without a warning. Any other unit is
   # read as proportions, which may be an input error if they do not sum to 1.
   # The 1e-3 tolerance matches composition data.
@@ -1279,7 +1338,64 @@ validate_age_to_length_conversion <- function(data, ages, years,
         fleets that use it."
       ))
     }
+
+    # A length bin that every age has 0 in gives an expected length
+    # composition of 0, which the model cannot fit to a value above 0. Lengths
+    # outside the fleet's bins are added to the first and last bins first, as
+    # when the model is built. A bin with no length compositions above 0 is
+    # allowed.
+    zero_bins <- resolve_age_to_length_conversion(all_data, years, fleet) |>
+      dplyr::mutate(
+        length = pmin(pmax(.data[["length"]], min(bins)), max(bins))
+      ) |>
+      dplyr::filter(.data[["length"]] %in% bins) |>
+      dplyr::summarize(
+        total = sum(.data[["value"]]),
+        .by = c("timing", "length")
+      ) |>
+      dplyr::filter(.data[["total"]] == 0)
+    if (NROW(zero_bins) == 0) {
+      next
+    }
+    is_positive_comp <- all_data[["type"]] == "length_comp" &
+      all_data[["fleet"]] %in% fleet &
+      !is.na(all_data[["observed"]]) &
+      all_data[["observed"]] > 0
+    # A table with timing NA is used in every year.
+    fitted_zero_bins <- all_data[is_positive_comp, ] |>
+      dplyr::distinct(year = .data[["timing"]], .data[["length"]]) |>
+      dplyr::inner_join(
+        zero_bins,
+        by = "length",
+        relationship = "many-to-many"
+      ) |>
+      dplyr::filter(
+        is.na(.data[["timing"]]) | .data[["timing"]] == .data[["year"]]
+      )
+    if (NROW(fitted_zero_bins) == 0) {
+      next
+    }
+    fitted_zero_bins <- fitted_zero_bins |>
+      dplyr::summarize(
+        n_years = dplyr::n_distinct(.data[["year"]]),
+        first_year = min(.data[["year"]]),
+        .by = "length"
+      )
+    zero_messages <- glue::glue(
+      "Length {fitted_zero_bins[['length']]} is all 0, and fleet ",
+      "\"{fleet}\" has length compositions above 0 there in ",
+      "{fitted_zero_bins[['n_years']]} year(s), starting in year ",
+      "{fitted_zero_bins[['first_year']]}."
+    )
+    names(zero_messages) <- rep("*", length(zero_messages))
+    cli::cli_abort(c(
+      "{.var age_to_length_conversion} values cannot all be 0 for a length
+      bin with length compositions above 0.",
+      zero_messages,
+      "i" = "Give at least 1 age a value above 0 in each of these bins."
+    ))
   }
+  inform_filled_years(data, "age_to_length_conversion")
   invisible(TRUE)
 }
 
@@ -1574,6 +1690,7 @@ validate_ageing_error <- function(data, ages, years) {
       'ageing_error'), fleet, timing)} to see the timings with rows."
     ))
   }
+  inform_filled_years(data, "ageing_error")
   invisible(TRUE)
 }
 
@@ -1853,6 +1970,7 @@ validate_weight_at_age <- function(data, ages, years) {
       ))
     }
   }
+  inform_filled_years(weight_data, "weight_at_age")
   invisible(TRUE)
 }
 
