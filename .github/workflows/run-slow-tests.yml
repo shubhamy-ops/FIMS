@@ -1,12 +1,11 @@
 name: run-slow-tests
+
 on:
-  # Allows manual trigger from the Actions tab
-  workflow_dispatch: 
-  # Trigger when creating a pull request
+  workflow_dispatch:
   pull_request:
     branches:
       - main
-      paths:
+    paths:
       - 'DESCRIPTION'
       - 'NAMESPACE'
       - 'R/**'
@@ -29,17 +28,12 @@ on:
       - 'data/**'
       - 'data-raw/**'
       - '.github/workflows/run-slow-tests.yml'
-   
-  # This runs at 00:00 UTC every Monday
   schedule:
-    - cron: '0 0 * * 1'  
+    - cron: '0 0 * * 1'
 
-# no permissions are needed by the default github token for this workflow to 
-# run, so don't pass any.  
-# https://docs.github.com/en/actions/writing-workflows/choosing-what-your-workflow-does/controlling-permissions-for-github_token  
-permissions: {}
+permissions:
+  contents: read
 
-# Cancel runs happening simultaneously on the same branch.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -47,10 +41,18 @@ concurrency:
 jobs:
   slow-tests:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    name: ${{ matrix.os }} (${{ matrix.test_type }})
+    runs-on: ${{ matrix.os }}
+    env:
+      RUN_SLOW_TESTS: "true"
+      GITHUB_PAT: ${{ secrets.PAT }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os:
+          - ubuntu-latest
+          - windows-latest
+          - macos-latest
         test_type:
           - slow
           - integration-ageing-error
@@ -66,38 +68,16 @@ jobs:
           - projections-looped
           - reshape_json_estimates
           - run_modified_pars_fims
-
-    name: ${{ matrix.os }} (${{ matrix.test_type }})
-    runs-on: ${{ matrix.os }}
-    
-    env:
-      RUN_SLOW_TESTS: "true"
-      GITHUB_PAT: ${{ secrets.PAT }}
-
     steps:
       - uses: actions/checkout@v7
-      
-      # Current Ubuntu runners lack enough RAM for parallel tests.
-      # The step below creates a 16 GB swap file to prevent R processes
-      # from being terminated due to out-of-memory errors.
+
       - name: Create Manual Swap (Linux)
         if: matrix.os == 'ubuntu-latest'
         run: |
-          # GitHub-hosted Ubuntu runners already have an active swap file at
-          # /swapfile. Attempting to modify it while active causes:
-          # "fallocate failed: Text file busy". Deactivate it first.
           sudo swapoff -a || true
-          # Use dd instead of fallocate because dd works on all filesystems
-          # (including those that don't support fallocate, such as some
-          # network-backed or ephemeral storage used by GitHub runners).
           sudo dd if=/dev/zero of=/swapfile bs=1M count=16384 status=progress
-          # Restricted permissions are required; swap files must be 
-          # readable only by the root user for security.
           sudo chmod 600 /swapfile
-          # Format the allocated file into a Linux swap area.
           sudo mkswap /swapfile
-          # Activate the swap file, adding 16GB of virtual memory to the 
-          # physical RAM.
           sudo swapon /swapfile
 
       - uses: r-lib/actions/setup-r@v2
@@ -111,28 +91,19 @@ jobs:
             any::snowfall
           needs: check
 
-      # The {snowfall} workers in test-slow-parallel-caa-mle-wrappers.R call
-      # library(FIMS), so FIMS must be installed from this checkout.
-      # devtools::test() only loads it in the main R process.
-      # quick = TRUE builds in src/, so load_all() in the next step reuses this
-      # build and the serial and parallel runs use the same compiled FIMS.
-     - name: Install FIMS for Parallel Workers
-        if: matrix.test_type == 'slow' || matrix.test_type == 'fims_retrospective' || matrix.test_type == 'fims_likelihood'
-     shell: Rscript {0}
-     run: devtools::install(quick = TRUE)
+      - name: Install FIMS for Parallel Workers
+        if: contains(fromJSON('["slow","fims_retrospective","fims_likelihood"]'), matrix.test_type)
+        shell: Rscript {0}
+        run: devtools::install(quick = TRUE)
 
       - name: Run Slow Tests Only
         env:
           TEST_FILTER: ${{ matrix.test_type }}
         shell: Rscript {0}
         run: |
-          # Windows-specific fix for the "files too big" error
           if (Sys.info()[["sysname"]] == "Windows") {
             withr::local_options(pkg.build_extra_flags = FALSE)
           }
-
           filter_pattern <- Sys.getenv("TEST_FILTER")
           message(paste("Running test suite matching filter:", filter_pattern))
-          # stop_on_failure = TRUE fails the job when an expectation fails.
           devtools::test(filter = filter_pattern, stop_on_failure = TRUE)
-
